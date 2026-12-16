@@ -1,0 +1,45 @@
+name: Generate Filipino voice clips
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/generate-voice.yml'
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd719a8eaf23d80c8e0366c8b9742403e3c3de
+        with:
+          persist-credentials: false
+      - name: Install audio tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg python3-venv
+          python3 -m venv .voice-env
+          .voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          .voice-env/bin/pip install transformers==4.51.3 numpy==2.2.5 scipy==1.15.2
+      - name: Render neural voices
+        run: .voice-env/bin/python scripts/generate_voice.py
+      - name: Validate clips
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          root = pathlib.Path('audio')
+          manifest = json.loads((root / 'manifest.json').read_text())
+          assert len(manifest) == 64, len(manifest)
+          for uri in manifest.values():
+              assert uri.startswith('/audio/')
+              path = pathlib.Path(uri.lstrip('/'))
+              assert path.is_file() and path.stat().st_size > 1024, path
+          print('Validated', len(manifest), 'clips')
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: filipino-voice-clips
+          path: audio/
+          if-no-files-found: error
+          retention-days: 7
