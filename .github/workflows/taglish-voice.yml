@@ -1,0 +1,121 @@
+name: Generate and publish Taglish explanation audio
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/taglish-voice.yml'
+permissions:
+  contents: read
+concurrency:
+  group: taglish-audio-generation
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install open-source voice model
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg python3-venv
+          python3 -m venv .voice-env
+          .voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
+          .voice-env/bin/pip install voxcpm==2.0.3
+      - name: Render bilingual narration
+        env:
+          SHARD: ${{ matrix.shard }}
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          .voice-env/bin/python - <<'PY'
+          import hashlib, json, os, subprocess, tempfile
+          from pathlib import Path
+          import numpy as np
+          import torch
+          import soundfile as sf
+          from voxcpm import VoxCPM
+          torch.set_num_threads(min(4,os.cpu_count() or 2))
+          notes=json.loads(Path('audio-source/taglish-study-notes.json').read_text(encoding='utf-8'))
+          assert len(notes)==len(set(notes))==100
+          model=VoxCPM.from_pretrained('openbmb/VoxCPM2',load_denoiser=False,optimize=False,device='cpu')
+          out=Path('rendered')
+          out.mkdir(exist_ok=True)
+          shard=int(os.environ['SHARD'])
+          for text in notes[shard::4]:
+              torch.manual_seed(42)
+              wave=np.asarray(model.generate(text='(A friendly Filipino male college tutor, clear conversational Tagalog and Philippine English, moderate pace)'+text,cfg_value=2.0,inference_timesteps=10,max_len=1024))
+              assert wave.size>0 and np.isfinite(wave).all()
+              name='taglish-'+hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]+'.mp3'
+              target=out/name
+              with tempfile.TemporaryDirectory() as tmp:
+                  wav=Path(tmp)/'voice.wav'
+                  sf.write(wav,wave,model.tts_model.sample_rate)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-codec:a','libmp3lame','-b:a','64k',str(target)],check=True)
+              assert 1024<target.stat().st_size<2000000
+              print('Rendered',name,flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: taglish-audio-${{ matrix.shard }}
+          path: rendered/*.mp3
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Download generated batches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 0 1 2 3; do
+            gh run download "${{ github.run_id }}" --repo laarne/lie --name "taglish-audio-$i" --dir "/tmp/taglish/$i"
+          done
+      - name: Validate every recording and prepare manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,shutil
+          from pathlib import Path
+          notes=json.loads(Path('audio-source/taglish-study-notes.json').read_text(encoding='utf-8'))
+          assert len(notes)==len(set(notes))==100
+          sources=list(Path('/tmp/taglish').glob('*/*.mp3'))
+          files={p.name:p for p in sources}
+          assert len(sources)==len(files)==100
+          manifest={t:'/audio/taglish-'+hashlib.sha256(t.encode('utf-8')).hexdigest()[:24]+'.mp3' for t in notes}
+          assert {v.split('/')[-1] for v in manifest.values()}==set(files)
+          out=Path('audio')
+          out.mkdir(exist_ok=True)
+          assert not out.is_symlink()
+          for name,src in files.items():
+              assert src.is_file() and not src.is_symlink() and 1024<src.stat().st_size<2000000
+              assert not (out/name).is_symlink()
+              shutil.copyfile(src,out/name)
+          (out/'taglish-explanations.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+          (out/'TAGLISH-VOICE-ATTRIBUTION.txt').write_text('Synthesized with OpenBMB VoxCPM2, Apache-2.0. https://github.com/OpenBMB/VoxCPM\n',encoding='utf-8')
+          PY
+      - name: Commit only Taglish audio
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- audio/taglish-*.mp3 audio/taglish-explanations.json audio/TAGLISH-VOICE-ATTRIBUTION.txt
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish 100 Taglish explanation audio clips"
+          for i in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+          done
+          exit 1
