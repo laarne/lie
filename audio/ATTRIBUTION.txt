@@ -1,5 +1,4 @@
-Generated using Meta MMS Tagalog and Cebuano models. CC BY-NC 4.0.
-https://huggingface.co/facebook/mms-tts-tgl
+Generated using Meta MMS Cebuano model. CC BY-NC 4.0.
 https://huggingface.co/facebook/mms-tts-ceb
 https://creativecommons.org/licenses/by-nc/4.0/
 Generated audio for noncommercial education.
