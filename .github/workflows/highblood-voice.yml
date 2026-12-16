@@ -1,0 +1,125 @@
+name: Generate and publish highblood Taglish commentary
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/highblood-voice.yml'
+permissions:
+  contents: read
+concurrency:
+  group: taglish-highblood-generation
+  cancel-in-progress: false
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install open-source voice model
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg python3-venv
+          python3 -m venv .voice-env
+          .voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
+          .voice-env/bin/pip install voxcpm==2.0.3
+      - name: Render mock-angry comedic Taglish narration
+        env:
+          SHARD: ${{ matrix.shard }}
+          CUDA_VISIBLE_DEVICES: ''
+        run: |
+          .voice-env/bin/python - <<'PY'
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+          import numpy as np
+          import torch
+          import soundfile as sf
+          from voxcpm import VoxCPM
+          torch.set_num_threads(min(4,os.cpu_count() or 2))
+          source=Path('index.html').read_text(encoding='utf-8')
+          groups=json.loads(re.search(r'const highbloodLines=(\{.*?\});',source).group(1))
+          notes=groups['praise']+groups['savage']+list(json.loads(re.search(r'const highbloodPunchlines=(\{.*?\});',source).group(1)).values())
+          assert len(notes)==len(set(notes))==164
+          model=VoxCPM.from_pretrained('openbmb/VoxCPM2',load_denoiser=False,optimize=False,device='cpu')
+          out=Path('rendered')
+          out.mkdir(exist_ok=True)
+          shard=int(os.environ['SHARD'])
+          for text in notes[shard::8]:
+              torch.manual_seed(42)
+              wave=np.asarray(model.generate(text='(An exasperated Filipino male professor in a comedy skit, mock angry, high energy, emphatic dramatic sarcastic timing, slightly raised voice, funny not threatening, clear conversational Tagalog and Philippine English)'+text,cfg_value=2.0,inference_timesteps=10,max_len=1024))
+              assert wave.size>0 and np.isfinite(wave).all()
+              name='highblood-'+hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]+'.mp3'
+              target=out/name
+              with tempfile.TemporaryDirectory() as tmp:
+                  wav=Path(tmp)/'voice.wav'
+                  sf.write(wav,wave,model.tts_model.sample_rate)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-codec:a','libmp3lame','-b:a','64k',str(target)],check=True)
+              assert 1024<target.stat().st_size<2000000
+              print('Rendered',name,flush=True)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: highblood-audio-${{ matrix.shard }}
+          path: rendered/*.mp3
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Download generated batches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 0 1 2 3 4 5 6 7; do
+            gh run download "${{ github.run_id }}" --repo laarne/lie --name "highblood-audio-$i" --dir "/tmp/highblood/$i"
+          done
+      - name: Validate every recording and prepare manifest
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,re,shutil
+          from pathlib import Path
+          source=Path('index.html').read_text(encoding='utf-8')
+          groups=json.loads(re.search(r'const highbloodLines=(\{.*?\});',source).group(1))
+          notes=groups['praise']+groups['savage']+list(json.loads(re.search(r'const highbloodPunchlines=(\{.*?\});',source).group(1)).values())
+          assert len(notes)==len(set(notes))==164
+          sources=list(Path('/tmp/highblood').glob('*/*.mp3'))
+          files={p.name:p for p in sources}
+          assert len(sources)==len(files)==164
+          manifest={t:'/audio/highblood-'+hashlib.sha256(t.encode('utf-8')).hexdigest()[:24]+'.mp3' for t in notes}
+          assert {v.split('/')[-1] for v in manifest.values()}==set(files)
+          out=Path('audio')
+          out.mkdir(exist_ok=True)
+          assert not out.is_symlink()
+          for name,src in files.items():
+              assert src.is_file() and not src.is_symlink() and 1024<src.stat().st_size<2000000
+              assert not (out/name).is_symlink()
+              shutil.copyfile(src,out/name)
+          (out/'highblood.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+          (out/'HIGHBLOOD-VOICE-ATTRIBUTION.txt').write_text('Synthesized with OpenBMB VoxCPM2, Apache-2.0. https://github.com/OpenBMB/VoxCPM\n',encoding='utf-8')
+          PY
+      - name: Commit only highblood audio
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- audio/highblood-*.mp3 audio/highblood.json audio/HIGHBLOOD-VOICE-ATTRIBUTION.txt
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish 164 mock-angry Taglish voice clips"
+          for i in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+          done
+          exit 1
