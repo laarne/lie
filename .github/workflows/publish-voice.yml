@@ -1,0 +1,59 @@
+name: Publish generated Filipino voice clips
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-voice.yml'
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: publish-filipino-voice
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Download validated audio artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download 49818310747 --repo laarne/lie --name filipino-voice-clips --dir /tmp/voice-review
+      - name: Verify and stage only expected audio files
+        run: |
+          python3 - <<'PY'
+          import json, re, shutil
+          from pathlib import Path
+          source = Path('/tmp/voice-review')
+          target = Path('audio')
+          target.mkdir(exist_ok=True)
+          if target.is_symlink():
+              raise RuntimeError('Unsafe output directory')
+          manifest = json.loads((source/'manifest.json').read_text())
+          lines = json.loads(re.search(r'const voiceLines=(\{.*?\});', Path('index.html').read_text()).group(1))
+          expected = {text: f'/audio/{kind}-{i:02d}.mp3' for kind, pool in lines.items() for i, text in enumerate(pool)}
+          assert manifest == expected and len(manifest) == 64
+          names = {'manifest.json','ATTRIBUTION.txt'} | {v.split('/')[-1] for v in manifest.values()}
+          assert {x.name for x in source.iterdir()} == names
+          for name in sorted(names):
+              p = source/name
+              assert p.is_file() and not p.is_symlink() and p.stat().st_size < 1000000
+              if name.endswith('.mp3'):
+                  assert p.stat().st_size > 1024
+                  assert p.read_bytes()[:3] == b'ID3' or p.read_bytes()[0] == 255
+              assert not (target/name).is_symlink()
+              shutil.copyfile(p,target/name)
+          print('Verified and staged 64 generated clips, attribution and manifest.')
+          PY
+      - name: Commit and push audio files
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- audio/
+          if git diff --cached --quiet; then echo 'Audio already published'; exit 0; fi
+          git commit -m "Publish 64 Filipino and Cebuano neural voice clips"
+          git push origin HEAD:main
