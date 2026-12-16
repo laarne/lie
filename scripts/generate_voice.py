@@ -22,14 +22,8 @@ if not match:
     raise RuntimeError("Cannot locate voice lines")
 lines = json.loads(match.group(1))
 manifest = {}
-# Use Cebuano for Cebuano-heavy lines, Tagalog otherwise.
-# Code-switching still requires native-speaker review.
-ceb = re.compile(r"\b(sakto|kaayo|kana|mao|jud|padayon|maayo|boanga|sayop|asa|gikan|gikulbaan|imong|gipili|sus|naunsa|kuyaw|walay|wala|mura|diha|ayaw|gibasi\w*|ginoo|bai|nimo|uy)\b", re.I)
-groups = {"ceb": [], "tgl": []}
-for kind, pool in lines.items():
-    for index, text in enumerate(pool):
-        groups["ceb" if ceb.search(text) else "tgl"].append((kind, index, text))
-
+# All reactions are Cebuano. English explanations use the browser's English voice.
+groups = {"ceb": [(kind, index, text) for kind, pool in lines.items() for index, text in enumerate(pool)]}
 torch.set_num_threads(2)
 torch.manual_seed(42)
 for language, entries in groups.items():
@@ -37,7 +31,7 @@ for language, entries in groups.items():
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = VitsModel.from_pretrained(model_id).eval()
     for kind, index, text in entries:
-        target = OUT / f"{kind}-{index:02d}.mp3"
+        target = OUT / f"bisaya-{kind}-{index:02d}.mp3"
         with torch.inference_mode():
             waveform = model(**tokenizer(text, return_tensors="pt")).waveform.squeeze().cpu().numpy()
         peak = max(float(np.max(np.abs(waveform))), 1e-8)
@@ -49,5 +43,5 @@ for language, entries in groups.items():
         manifest[text] = "/audio/" + target.name
     del model, tokenizer
 (OUT / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-(OUT / "ATTRIBUTION.txt").write_text("Generated using Meta MMS Tagalog and Cebuano models. CC BY-NC 4.0.\nhttps://huggingface.co/facebook/mms-tts-tgl\nhttps://huggingface.co/facebook/mms-tts-ceb\nhttps://creativecommons.org/licenses/by-nc/4.0/\nGenerated audio for noncommercial education.\n", encoding="utf-8")
+(OUT / "ATTRIBUTION.txt").write_text("Generated using Meta MMS Cebuano model. CC BY-NC 4.0.\nhttps://huggingface.co/facebook/mms-tts-ceb\nhttps://creativecommons.org/licenses/by-nc/4.0/\nGenerated audio for noncommercial education.\n", encoding="utf-8")
 print(f"Generated {len(manifest)} clips. Review their pronunciation and quality before publishing.")
