@@ -1,4 +1,4 @@
-name: Generate Filipino voice clips
+name: Generate and publish Bisaya voice clips
 on:
   workflow_dispatch:
   push:
@@ -23,7 +23,9 @@ jobs:
           .voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
           .voice-env/bin/pip install transformers==4.51.3 numpy==2.2.5 scipy==1.15.2
       - name: Render neural voices
-        run: .voice-env/bin/python scripts/generate_voice.py
+        run: |
+          rm -rf audio
+          .voice-env/bin/python scripts/generate_voice.py
       - name: Validate clips
         run: |
           python3 - <<'PY'
@@ -32,14 +34,66 @@ jobs:
           manifest = json.loads((root / 'manifest.json').read_text())
           assert len(manifest) == 64, len(manifest)
           for uri in manifest.values():
-              assert uri.startswith('/audio/')
+              assert uri.startswith('/audio/bisaya-')
               path = pathlib.Path(uri.lstrip('/'))
               assert path.is_file() and path.stat().st_size > 1024, path
           print('Validated', len(manifest), 'clips')
           PY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: filipino-voice-clips
+          name: bisaya-voice-clips
           path: audio/
           if-no-files-found: error
           retention-days: 7
+  publish:
+    needs: generate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Download generated audio
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "${{ github.run_id }}" --repo laarne/lie --name bisaya-voice-clips --dir /tmp/bisaya-voice
+      - name: Validate and install
+        run: |
+          python3 - <<'PY'
+          import json, re, shutil
+          from pathlib import Path
+          src = Path('/tmp/bisaya-voice')
+          dst = Path('audio')
+          assert not dst.is_symlink()
+          lines = json.loads(re.search(r'const voiceLines=(\{.*?\});', Path('index.html').read_text()).group(1))
+          expected = {text: f'/audio/bisaya-{kind}-{i:02d}.mp3' for kind, pool in lines.items() for i, text in enumerate(pool)}
+          manifest = json.loads((src/'manifest.json').read_text())
+          assert manifest == expected and len(manifest) == 64
+          names = {'manifest.json','ATTRIBUTION.txt'} | {v.split('/')[-1] for v in manifest.values()}
+          assert {p.name for p in src.iterdir()} == names
+          for name in names:
+              p = src/name
+              assert p.is_file() and not p.is_symlink() and p.stat().st_size < 1000000
+              if name.endswith('.mp3'):
+                  assert p.stat().st_size > 1024
+                  assert p.read_bytes()[:3] == b'ID3' or p.read_bytes()[0] == 255
+          dst.mkdir(exist_ok=True)
+          for name in names:
+              assert not (dst/name).is_symlink()
+              shutil.copyfile(src/name, dst/name)
+          for p in dst.glob('*.mp3'):
+              if p.name not in names and re.fullmatch(r'(praise|roast|savage)-\d{2}\.mp3',p.name):
+                  p.unlink()
+          print('Verified 64 Cebuano clips')
+          PY
+      - name: Commit audio
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- audio/
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish 64 pure Bisaya neural voice clips"
+          git push origin HEAD:main
