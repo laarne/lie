@@ -1,0 +1,77 @@
+name: Generate and publish Cebuano explanations
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/explanation-voice.yml'
+permissions:
+  contents: write
+concurrency:
+  group: publish-cebuano-explanations
+  cancel-in-progress: false
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: main
+      - name: Install audio tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg python3-venv
+          python3 -m venv .voice-env
+          .voice-env/bin/pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          .voice-env/bin/pip install transformers==4.51.3 numpy==2.2.5 scipy==1.15.2
+      - name: Generate and validate Cebuano narration
+        run: |
+          .voice-env/bin/python - <<'PY'
+          import json, hashlib, subprocess, tempfile
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from scipy.io.wavfile import write
+          from transformers import AutoTokenizer, VitsModel
+          torch.set_num_threads(2)
+          torch.manual_seed(42)
+          notes=json.loads(Path('audio-source/cebuano-study-notes.json').read_text(encoding='utf-8'))
+          assert len(notes)==len(set(notes))==100
+          tok=AutoTokenizer.from_pretrained('facebook/mms-tts-ceb')
+          model=VitsModel.from_pretrained('facebook/mms-tts-ceb').eval()
+          out=Path('audio')
+          out.mkdir(exist_ok=True)
+          assert not out.is_symlink()
+          manifest={}
+          for text in notes:
+              name='explanation-'+hashlib.sha256(text.encode('utf-8')).hexdigest()[:24]+'.mp3'
+              target=out/name
+              assert not target.is_symlink()
+              with torch.inference_mode():
+                  waveform=model(**tok(text,return_tensors='pt')).waveform.squeeze().cpu().numpy()
+              assert np.isfinite(waveform).all() and waveform.size>0
+              pcm=(np.clip(waveform/max(float(np.max(np.abs(waveform))),1e-8)*.88,-1,1)*32767).astype(np.int16)
+              with tempfile.TemporaryDirectory() as tmp:
+                  wav=Path(tmp)/'voice.wav'
+                  write(wav,model.config.sampling_rate,pcm)
+                  subprocess.run(['ffmpeg','-y','-loglevel','error','-i',str(wav),'-codec:a','libmp3lame','-b:a','48k',str(target)],check=True)
+              assert 1024<target.stat().st_size<1000000
+              manifest[text]='/audio/'+name
+          assert len(set(manifest.values()))==100
+          (out/'explanations.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+          (out/'EXPLANATION-VOICE-ATTRIBUTION.txt').write_text('Meta MMS Cebuano model, CC BY-NC 4.0. Noncommercial educational use. https://huggingface.co/facebook/mms-tts-ceb\n',encoding='utf-8')
+          print('Verified 100 Cebuano explanation MP3s')
+          PY
+      - name: Commit only the explanation audio
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- audio/explanation-*.mp3 audio/explanations.json audio/EXPLANATION-VOICE-ATTRIBUTION.txt
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish 100 Cebuano educational explanation recordings"
+          for i in 1 2 3; do
+            git pull --rebase origin main
+            if git push origin HEAD:main; then exit 0; fi
+          done
+          exit 1
